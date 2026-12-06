@@ -12,7 +12,7 @@ import pandas as pd
 import torch
 from datasets import load_dataset
 from pandas import DataFrame
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForQuestionAnswering, AutoTokenizer
 
 from core_utils.llm.llm_pipeline import AbstractLLMPipeline
@@ -54,16 +54,19 @@ class RawDataPreprocessor(AbstractRawDataPreprocessor):
         Returns:
             dict: Dataset key properties
         """
-        raw_data = self._raw_data.astype(str).replace("", pd.NA)
+        text_columns = [column for column in self._raw_data.columns if column != "messages"]
+        raw_data = self._raw_data.copy()
+        raw_data[text_columns] = raw_data[text_columns].replace("", pd.NA)
         not_empty = raw_data.dropna()
-        lengths = pd.concat([not_empty["prompt"], not_empty["messages"]]).str.len()
+        prompt_len = not_empty["prompt"].str.len()
+        messages_len = not_empty["messages"].astype(str).str.len()
         return {
             "dataset_number_of_samples": len(self._raw_data),
             "dataset_columns": self._raw_data.shape[1],
-            "dataset_duplicates": int(raw_data.duplicated().sum()),
+            "dataset_duplicates": int(self._raw_data.astype(str).duplicated().sum()),
             "dataset_empty_rows": len(raw_data) - len(not_empty),
-            "dataset_sample_min_len": int(lengths.min()),
-            "dataset_sample_max_len": int(lengths.max()),
+            "dataset_sample_min_len": int(min(prompt_len.min(), messages_len.min())),
+            "dataset_sample_max_len": int(max(prompt_len.max(), messages_len.max())),
         }
 
     @report_time
@@ -73,10 +76,16 @@ class RawDataPreprocessor(AbstractRawDataPreprocessor):
         """
         data = self._raw_data[self._raw_data["category"] == "Closed QA"]
         data = data[["prompt", "messages"]]
+        data["messages"] = data["messages"].apply(lambda x: f"{x}")
         data = data.rename(columns={"prompt": ColumnNames.QUESTION.value})
         data = data.reset_index(drop=True)
-        data[ColumnNames.CONTEXT.value] = data["messages"].apply(lambda x: x[0]["content"])
-        data[ColumnNames.TARGET.value] = data["messages"].apply(lambda x: x[-1]["content"])
+        parts = data["messages"].str.split(", 'role': 'user'}", expand=True)
+        data[ColumnNames.CONTEXT.value] = parts[0].str.split("'content': ", n=1).str[1].str[1:-1]
+        data[ColumnNames.TARGET.value] = (
+            parts[1].str.split("'content': ", n=1)
+            .str[1].str.rsplit(", 'role': 'assistant'", n=1)
+            .str[0].str[1:-1]
+        )
         self._data = data.drop(columns=["messages"])
 
 
@@ -124,6 +133,7 @@ class TaskDataset(Dataset):
         Returns:
             pandas.DataFrame: Preprocessed DataFrame
         """
+        return self._data
 
 
 class LLMPipeline(AbstractLLMPipeline):
@@ -145,7 +155,8 @@ class LLMPipeline(AbstractLLMPipeline):
             device (str): The device for inference
         """
         super().__init__(model_name, dataset, max_length, batch_size, device)
-        self._model = AutoModelForQuestionAnswering.from_pretrained(model_name)
+        self._model = AutoModelForQuestionAnswering.from_pretrained(model_name,
+                                                                    dtype=torch.float32)
         self._model.to(self._device)
         self._tokenizer = AutoTokenizer.from_pretrained(model_name)
 
@@ -160,6 +171,10 @@ class LLMPipeline(AbstractLLMPipeline):
         Returns:
             str | None: A prediction
         """
+        if self._model is None:
+            return None
+        question, context = sample
+        return self._infer_batch([(question,), (context,)])[0]
 
     @report_time
     def infer_dataset(self) -> pd.DataFrame:
@@ -169,6 +184,16 @@ class LLMPipeline(AbstractLLMPipeline):
         Returns:
             pd.DataFrame: Data with predictions
         """
+        dataloader = DataLoader(self._dataset, batch_size=self._batch_size)
+        predictions = []
+        for batch in dataloader:
+            predictions.extend(self._infer_batch(batch))
+        return pd.DataFrame(
+            {
+                ColumnNames.TARGET.value: self._dataset.data[ColumnNames.TARGET.value],
+                ColumnNames.PREDICTION.value: predictions,
+            }
+        )
 
     @torch.no_grad()
     def _infer_batch(self, sample_batch: Sequence[tuple[str, ...]]) -> list[str]:
@@ -181,6 +206,19 @@ class LLMPipeline(AbstractLLMPipeline):
         Returns:
             list[str]: Model predictions as strings
         """
+        if self._model is None:
+            raise ValueError("Model is not initialized")
+        pairs = list(zip(*sample_batch))
+        inputs = self._tokenizer(pairs, padding=True, truncation=True, return_tensors="pt")
+        outputs = self._model(**inputs)
+        starts = outputs.start_logits.argmax(dim=1)
+        ends = outputs.end_logits.argmax(dim=1)
+
+        answers = []
+        for i in range(len(pairs)):
+            answer_ids = inputs["input_ids"][i][starts[i]: ends[i] + 1]
+            answers.append(self._tokenizer.decode(answer_ids, skip_special_tokens=True))
+        return answers
 
 
 class TaskEvaluator(AbstractTaskEvaluator):
